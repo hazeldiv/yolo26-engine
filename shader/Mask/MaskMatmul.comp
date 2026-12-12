@@ -1,0 +1,24 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform P {
+    uint C; uint H; uint W; uint N;
+} p;
+
+layout(set = 0, binding = 0) readonly restrict buffer Proto { float Proto_[]; };
+layout(set = 0, binding = 1) readonly restrict buffer Coeff { float Coeff_[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer Out { float Out_[]; };
+
+void main() {
+    uint plane = p.H * p.W;
+    uint s = gl_GlobalInvocationID.x;
+    uint m = gl_GlobalInvocationID.y;
+    if (m >= p.N || s >= plane) return;
+
+    float acc = 0.0;
+    for (uint k = 0u; k < p.C; k++) {
+        acc += Proto_[k * plane + s] * Coeff_[m * p.C + k];
+    }
+    Out_[m * plane + s] = acc;
+}

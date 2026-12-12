@@ -1,0 +1,49 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform P {
+    uint mw; uint mh; uint outW; uint outH; uint N;
+} p;
+
+layout(set = 0, binding = 0) readonly restrict buffer Mask { float Mask_[]; };
+layout(set = 0, binding = 1) readonly restrict buffer Box { float Box_[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer Out { uint8_t Out_[]; };
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint m = gl_GlobalInvocationID.z;
+    if (m >= p.N || x >= p.outW || y >= p.outH) return;
+
+    float fx = (float(x) + 0.5) * float(p.mw) / float(p.outW) - 0.5;
+    float fy = (float(y) + 0.5) * float(p.mh) / float(p.outH) - 0.5;
+    fx = clamp(fx, 0.0, float(p.mw) - 1.0);
+    fy = clamp(fy, 0.0, float(p.mh) - 1.0);
+
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(x0 + 1u, p.mw - 1u);
+    uint y1 = min(y0 + 1u, p.mh - 1u);
+    float wx = fx - float(x0);
+    float wy = fy - float(y0);
+
+    uint plane = p.mh * p.mw;
+    uint base = m * plane;
+    float v00 = Mask_[base + y0 * p.mw + x0];
+    float v01 = Mask_[base + y0 * p.mw + x1];
+    float v10 = Mask_[base + y1 * p.mw + x0];
+    float v11 = Mask_[base + y1 * p.mw + x1];
+    float top = v00 + (v01 - v00) * wx;
+    float bot = v10 + (v11 - v10) * wx;
+    float v = top + (bot - top) * wy;
+
+    float x1b = Box_[m * 4u + 0u];
+    float y1b = Box_[m * 4u + 1u];
+    float x2b = Box_[m * 4u + 2u];
+    float y2b = Box_[m * 4u + 3u];
+    bool inside = float(x) >= x1b && float(x) < x2b && float(y) >= y1b && float(y) < y2b;
+
+    Out_[(m * p.outH + y) * p.outW + x] = (v > 0.0 && inside) ? uint8_t(1) : uint8_t(0);
+}

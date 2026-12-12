@@ -9,6 +9,7 @@ typedef struct graph_res {
     int64_t size;
     int64_t off;
     int64_t nbytes;
+    int elemBytes;
 } graph_res;
 
 typedef struct graph_op {
@@ -41,6 +42,17 @@ typedef struct graph_plan {
     int outBoxes;
     int outClasses;
     int outTopk;
+    int hasProto;
+    int protoRes;
+    int protoChannels;
+    int protoHeight;
+    int protoWidth;
+    int maskRes;
+    int maskCoeffRes;
+    int maskBoxRes;
+    int maxMasks;
+    int maskOpStart;
+    char* namesValue;
 } graph_plan;
 
 int compileOnnx(const char* onnxPath, graph_plan* plan);

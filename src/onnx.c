@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 typedef struct {
     const unsigned char* p;
@@ -259,24 +262,31 @@ static void parseType(pb_t* c, int64_t** dims, int* nDims) {
     }
 }
 
-static void parseValueInfo(pb_t* c, onnx_model* m) {
-    char* name = NULL;
-    int64_t* dims = NULL;
-    int nDims = 0;
+static void parseValueInfo(pb_t* c, char** name, int64_t** dims, int* nDims) {
+    *name = NULL;
+    *dims = NULL;
+    *nDims = 0;
     while (c->p < c->end) {
         int f, w;
         if (!pbTag(c, &f, &w)) break;
         if (f == 1 && w == 2) {
-            name = pbString(c);
+            *name = pbString(c);
         } else if (f == 2 && w == 2) {
             size_t len;
             const unsigned char* d = pbBytes(c, &len);
             pb_t sub = {d, d + len};
-            parseType(&sub, &dims, &nDims);
+            parseType(&sub, dims, nDims);
         } else {
             pbSkip(c, w);
         }
     }
+}
+
+static void parseInputInfo(pb_t* c, onnx_model* m) {
+    char* name = NULL;
+    int64_t* dims = NULL;
+    int nDims = 0;
+    parseValueInfo(c, &name, &dims, &nDims);
     if (m->inputName == NULL && name != NULL) {
         m->inputName = name;
         m->inputDims = dims;
@@ -285,6 +295,18 @@ static void parseValueInfo(pb_t* c, onnx_model* m) {
         free(name);
         free(dims);
     }
+}
+
+static void parseOutputInfo(pb_t* c, onnx_model* m) {
+    char* name = NULL;
+    int64_t* dims = NULL;
+    int nDims = 0;
+    parseValueInfo(c, &name, &dims, &nDims);
+    m->outputs = (onnx_value*)realloc(m->outputs, ((size_t)m->nOutputs + 1) * sizeof(onnx_value));
+    onnx_value* v = &m->outputs[m->nOutputs++];
+    v->name = name;
+    v->dims = dims;
+    v->nDims = nDims;
 }
 
 static void parseGraph(pb_t* c, onnx_model* m) {
@@ -307,15 +329,86 @@ static void parseGraph(pb_t* c, onnx_model* m) {
             size_t len;
             const unsigned char* d = pbBytes(c, &len);
             pb_t sub = {d, d + len};
-            parseValueInfo(&sub, m);
+            parseInputInfo(&sub, m);
+        } else if (f == 12 && w == 2) {
+            size_t len;
+            const unsigned char* d = pbBytes(c, &len);
+            pb_t sub = {d, d + len};
+            parseOutputInfo(&sub, m);
         } else {
             pbSkip(c, w);
         }
     }
 }
 
+static void parseMeta(pb_t* c, onnx_model* m) {
+    char* key = NULL;
+    char* val = NULL;
+    while (c->p < c->end) {
+        int f, w;
+        if (!pbTag(c, &f, &w)) break;
+        if (f == 1 && w == 2) {
+            key = pbString(c);
+        } else if (f == 2 && w == 2) {
+            val = pbString(c);
+        } else {
+            pbSkip(c, w);
+        }
+    }
+    if (key != NULL && val != NULL && strcmp(key, "names") == 0) {
+        free(m->namesValue);
+        m->namesValue = val;
+        val = NULL;
+    }
+    free(key);
+    free(val);
+}
+
 int onnxLoad(const char* path, onnx_model* m) {
     memset(m, 0, sizeof(*m));
+#ifdef _WIN32
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) {
+        CloseHandle(file);
+        return -1;
+    }
+    HANDLE mapping = CreateFileMappingA(file, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (mapping == NULL) {
+        CloseHandle(file);
+        return -1;
+    }
+    const unsigned char* buf = (const unsigned char*)MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    if (buf == NULL) {
+        CloseHandle(mapping);
+        CloseHandle(file);
+        return -1;
+    }
+    pb_t c = {buf, buf + size.QuadPart};
+    while (c.p < c.end) {
+        int fld, w;
+        if (!pbTag(&c, &fld, &w)) break;
+        if (fld == 7 && w == 2) {
+            size_t l;
+            const unsigned char* d = pbBytes(&c, &l);
+            pb_t sub = {d, d + l};
+            parseGraph(&sub, m);
+        } else if (fld == 14 && w == 2) {
+            size_t l;
+            const unsigned char* d = pbBytes(&c, &l);
+            pb_t sub = {d, d + l};
+            parseMeta(&sub, m);
+        } else {
+            pbSkip(&c, w);
+        }
+    }
+    UnmapViewOfFile(buf);
+    CloseHandle(mapping);
+    CloseHandle(file);
+    return 0;
+#else
     FILE* f = fopen(path, "rb");
     if (f == NULL) return -1;
     fseek(f, 0, SEEK_END);
@@ -338,12 +431,18 @@ int onnxLoad(const char* path, onnx_model* m) {
             const unsigned char* d = pbBytes(&c, &l);
             pb_t sub = {d, d + l};
             parseGraph(&sub, m);
+        } else if (fld == 14 && w == 2) {
+            size_t l;
+            const unsigned char* d = pbBytes(&c, &l);
+            pb_t sub = {d, d + l};
+            parseMeta(&sub, m);
         } else {
             pbSkip(&c, w);
         }
     }
     free(buf);
     return 0;
+#endif
 }
 
 const onnx_attr* onnxAttr(const onnx_node* n, const char* name) {
@@ -385,9 +484,15 @@ void onnxFree(onnx_model* m) {
         free(m->inits[i].fdata);
         free(m->inits[i].idata);
     }
+    for (int i = 0; i < m->nOutputs; i++) {
+        free(m->outputs[i].name);
+        free(m->outputs[i].dims);
+    }
+    free(m->outputs);
     free(m->nodes);
     free(m->inits);
     free(m->inputName);
     free(m->inputDims);
+    free(m->namesValue);
     memset(m, 0, sizeof(*m));
 }

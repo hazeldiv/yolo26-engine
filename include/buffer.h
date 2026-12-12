@@ -26,6 +26,8 @@ void bufferAllocClear(void);
 void bufferAllocFail(const char* message);
 void createTransferAndCopy(VkDevice device, VkQueue queue, buffer* buffers, int bufferCount);
 void readBuffer(VkDevice device, VkPhysicalDevice physicalDevice, VkQueue queue, buffer buf, void* output);
+void readBufferRange(VkDevice device, VkPhysicalDevice physicalDevice, VkQueue queue, buffer buf,
+                     int64_t offset, int64_t size, void* output);
 void writeStaging(VkDevice device, buffer* buf, const void* data, int64_t size);
 void clearStaging(VkDevice device, buffer* buf);
 void releaseStaging(VkDevice device, buffer* buf);

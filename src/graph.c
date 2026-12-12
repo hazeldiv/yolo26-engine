@@ -43,10 +43,11 @@ int graphLoad(yolo_graph* g, const char* onnxPath, const char* shaderDir) {
             resIndex[i] = wi;
             wi++;
         } else {
-            int64_t bytes = r->size * 4;
+            int64_t bytes = r->size * r->elemBytes;
             if (bytes <= 0) bytes = 4;
             void* zero = calloc(1, (size_t)bytes);
-            int memType = (i == plan.outputRes) ? MEMORY_RAM_CACHED : MEMORY_VRAM;
+            int hostRead = (i == plan.outputRes) || (plan.hasProto && (i == plan.maskCoeffRes || i == plan.maskBoxRes));
+            int memType = hostRead ? MEMORY_RAM_CACHED : MEMORY_VRAM;
             g->bufferNames[ai] = strdup(r->name);
             g->buffers[ai] = createBufferNamed(g->sess.dev.device, g->sess.dev.physicalDevice,
                                                zero, bytes, memType, r->name);
@@ -74,6 +75,17 @@ int graphLoad(yolo_graph* g, const char* onnxPath, const char* shaderDir) {
     g->outBoxes = plan.outBoxes;
     g->outClasses = plan.outClasses;
     g->outTopk = plan.outTopk;
+    g->hasProto = plan.hasProto;
+    g->protoChannels = plan.protoChannels;
+    g->protoHeight = plan.protoHeight;
+    g->protoWidth = plan.protoWidth;
+    g->maxMasks = plan.maxMasks;
+    g->protoIndex = plan.hasProto ? resIndex[plan.protoRes] : -1;
+    g->maskIndex = plan.hasProto ? resIndex[plan.maskRes] : -1;
+    g->maskCoeffIndex = plan.hasProto ? resIndex[plan.maskCoeffRes] : -1;
+    g->maskBoxIndex = plan.hasProto ? resIndex[plan.maskBoxRes] : -1;
+    g->namesValue = plan.namesValue;
+    plan.namesValue = NULL;
 
     g->onnxCount = plan.tensorCount;
     g->onnxNames = (char**)calloc((size_t)plan.tensorCount, sizeof(char*));
@@ -103,6 +115,12 @@ int graphLoad(yolo_graph* g, const char* onnxPath, const char* shaderDir) {
         op->dispatchY = o->dispatchY;
         op->dispatchZ = o->dispatchZ;
     }
+
+    int maskStart = plan.maskOpStart;
+    if (maskStart < 0 || maskStart > g->opCount) maskStart = g->opCount;
+    g->maskOpCount = g->opCount - maskStart;
+    g->maskOps = g->maskOpCount > 0 ? g->ops + maskStart : NULL;
+    g->opCount = maskStart;
 
     free(resKind);
     free(resIndex);
@@ -172,6 +190,33 @@ void graphReadOutput(yolo_graph* g, float* out) {
                g->buffers[g->outputIndex], out);
 }
 
+void graphRunMasks(yolo_graph* g, const float* coeffs, const float* boxes, int nMasks) {
+    if (!g->hasProto || g->maskOpCount <= 0) return;
+    int n = nMasks < g->maxMasks ? nMasks : g->maxMasks;
+    if (n < 0) n = 0;
+    buffer* cb = &g->buffers[g->maskCoeffIndex];
+    if (cb->mappedMemory != NULL) {
+        memset(cb->mappedMemory, 0, (size_t)cb->size);
+        if (n > 0) memcpy(cb->mappedMemory, coeffs, sizeof(float) * (size_t)n * g->protoChannels);
+    }
+    buffer* bb = &g->buffers[g->maskBoxIndex];
+    if (bb->mappedMemory != NULL) {
+        memset(bb->mappedMemory, 0, (size_t)bb->size);
+        if (n > 0) memcpy(bb->mappedMemory, boxes, sizeof(float) * (size_t)n * 4);
+    }
+    execute(g->sess, g->maskOps, g->maskOpCount);
+}
+
+void graphReadMasks(yolo_graph* g, unsigned char* out, int nMasks) {
+    if (!g->hasProto || g->maskIndex < 0) return;
+    int n = nMasks < g->maxMasks ? nMasks : g->maxMasks;
+    if (n <= 0) return;
+    buffer* mb = &g->buffers[g->maskIndex];
+    int64_t per = mb->size / g->maxMasks;
+    readBufferRange(g->sess.dev.device, g->sess.dev.physicalDevice, g->sess.dev.queue,
+                    *mb, 0, per * n, out);
+}
+
 int graphReadTensor(yolo_graph* g, const char* onnxName, float* out, int* count) {
     for (int i = 0; i < g->onnxCount; i++) {
         if (strcmp(g->onnxNames[i], onnxName) == 0) {
@@ -208,6 +253,7 @@ void graphFree(yolo_graph* g) {
     free(g->onnxNames);
     free(g->onnxBuf);
     free(g->onnxOff);
+    free(g->namesValue);
     destroySession(g->sess);
     memset(g, 0, sizeof(*g));
 }

@@ -6,6 +6,8 @@
 #include <math.h>
 
 #define MAX_DIMS 8
+#define MASK_LIMIT 32
+#define MASK_GRID 640
 
 typedef struct {
     int n;
@@ -67,6 +69,10 @@ typedef struct {
     int zeroRes;
     int im2colRes;
     int padRes;
+    int maskCoeffRes;
+    int maskBoxRes;
+    int maskFloatRes;
+    int maskOutRes;
     int nAct;
     int failed;
     char err[256];
@@ -147,6 +153,7 @@ static int pushRes(graph_plan* p, const char* name, int isWeight, int64_t size, 
     r->size = size;
     r->off = off;
     r->nbytes = nbytes;
+    r->elemBytes = 4;
     return p->resCount++;
 }
 
@@ -243,6 +250,12 @@ static int newBuffer(builder* b, int64_t size) {
     snprintf(name, sizeof(name), "t%d", b->nAct);
     b->nAct++;
     return pushRes(b->plan, name, 0, size, 0, 0);
+}
+
+static int newBufferElem(builder* b, int64_t size, int elemBytes) {
+    int r = newBuffer(b, size);
+    b->plan->res[r].elemBytes = elemBytes;
+    return r;
 }
 
 static int addWeight(builder* b, const char* name, const void* data, int64_t nbytes) {
@@ -378,6 +391,33 @@ static shp inferConv(builder* b, const onnx_node* n) {
     return r;
 }
 
+static shp inferConvTranspose(builder* b, const onnx_node* n) {
+    shp r;
+    memset(&r, 0, sizeof(r));
+    shp* xs = shapeOf(b, n->inputs[0]);
+    const onnx_tensor* w = onnxInit(b->onm, n->inputs[1]);
+    if (xs == NULL || w == NULL || w->nDims < 4) return r;
+    const onnx_attr* st = onnxAttr(n, "strides");
+    const onnx_attr* pd = onnxAttr(n, "pads");
+    const onnx_attr* dl = onnxAttr(n, "dilations");
+    int64_t kh = w->dims[2];
+    int64_t kw = w->dims[3];
+    int64_t sh = st ? st->ints[0] : 1;
+    int64_t sw = st ? st->ints[1] : 1;
+    int64_t pt = pd ? pd->ints[0] : 0;
+    int64_t pl = pd ? pd->ints[1] : 0;
+    int64_t pb = pd ? pd->ints[2] : 0;
+    int64_t pr = pd ? pd->ints[3] : 0;
+    int64_t dh = dl ? dl->ints[0] : 1;
+    int64_t dw = dl ? dl->ints[1] : 1;
+    r.n = 4;
+    r.d[0] = xs->d[0];
+    r.d[1] = w->dims[1];
+    r.d[2] = (xs->d[2] - 1) * sh + dh * (kh - 1) + 1 - pt - pb;
+    r.d[3] = (xs->d[3] - 1) * sw + dw * (kw - 1) + 1 - pl - pr;
+    return r;
+}
+
 static shp inferPool(builder* b, const onnx_node* n) {
     shp r;
     memset(&r, 0, sizeof(r));
@@ -412,6 +452,9 @@ static void inferNode(builder* b, const onnx_node* n) {
 
     if (strcmp(t, "Conv") == 0) {
         shp s = inferConv(b, n);
+        if (s.n == 4) setShape(b, n->outputs[0], s);
+    } else if (strcmp(t, "ConvTranspose") == 0) {
+        shp s = inferConvTranspose(b, n);
         if (s.n == 4) setShape(b, n->outputs[0], s);
     } else if (strcmp(t, "MaxPool") == 0) {
         shp s = inferPool(b, n);
@@ -722,12 +765,15 @@ static void collectVisit(builder* b, const char* t, nameEnt** seen, int* nSeen, 
     (*order)[(*nOrder)++] = ni;
 }
 
-static void collect(builder* b, const char* pred, int** order, int* nOrder) {
+static void collect(builder* b, const char* const* roots, int nRoots, int* rootEnd, int** order, int* nOrder) {
     nameEnt* seen = NULL;
     int nSeen = 0;
     *order = NULL;
     *nOrder = 0;
-    collectVisit(b, pred, &seen, &nSeen, order, nOrder);
+    for (int i = 0; i < nRoots; i++) {
+        collectVisit(b, roots[i], &seen, &nSeen, order, nOrder);
+        if (rootEnd != NULL) rootEnd[i] = *nOrder;
+    }
     free(seen);
 }
 
@@ -861,6 +907,82 @@ static void emitConv(builder* b, const onnx_node* n, int layer) {
     }
 }
 
+static void emitConvTranspose(builder* b, const onnx_node* n, int layer) {
+    const char* x = n->inputs[0];
+    const char* wname = n->inputs[1];
+    const char* bname = n->inputs[2];
+    const char* out = n->outputs[0];
+    shp* xsp = shapeOf(b, x);
+    shp* osp = shapeOf(b, out);
+    const onnx_tensor* wt = onnxInit(b->onm, wname);
+    const onnx_tensor* bt = onnxInit(b->onm, bname);
+    slotEnt* xs = slotOf(b, x);
+    if (xsp == NULL || osp == NULL || wt == NULL || bt == NULL || xs == NULL) {
+        fail(b, "convtranspose missing shape or weight");
+        return;
+    }
+    if (wt->nDims < 4) {
+        fail(b, "convtranspose weight rank");
+        return;
+    }
+    int kh = (int)wt->dims[2];
+    int kw = (int)wt->dims[3];
+    int group = (int)attrInt(n, "group", 1);
+    int stride = (int)attrInt(n, "strides", 1);
+    int pad = (int)attrInt(n, "pads", 0);
+    if (kh != 2 || kw != 2 || stride != 2 || pad != 0 || group != 1) {
+        fail(b, "unsupported convtranspose");
+        return;
+    }
+    int Cin = (int)xsp->d[1], Hin = (int)xsp->d[2], Win = (int)xsp->d[3];
+    int Cout = (int)osp->d[1];
+    if ((int)osp->d[2] != Hin * 2 || (int)osp->d[3] != Win * 2) {
+        fail(b, "unsupported convtranspose output size");
+        return;
+    }
+    int M = Hin * Win;
+    int Nout = Cout * 4;
+    int Kpad = (int)ceil16(Cin);
+    int Npad = (int)ceil32(Nout);
+    float* W2 = (float*)calloc((size_t)Kpad * Nout, 4);
+    for (int ci = 0; ci < Cin; ci++) {
+        for (int co = 0; co < Cout; co++) {
+            for (int ky = 0; ky < 2; ky++) {
+                for (int kx = 0; kx < 2; kx++) {
+                    int j = co * 4 + ky * 2 + kx;
+                    W2[(int64_t)ci * Nout + j] = wt->fdata[((int64_t)ci * Cout + co) * 4 + ky * 2 + kx];
+                }
+            }
+        }
+    }
+    char wb[220];
+    snprintf(wb, sizeof(wb), "%s_ps", wname);
+    int wbuf = weightBlock16(b, wb, W2, Cin, Nout, Kpad, Npad);
+    free(W2);
+    float* bias = (float*)calloc((size_t)Npad, 4);
+    for (int co = 0; co < Cout; co++) {
+        for (int q = 0; q < 4; q++) bias[co * 4 + q] = bt->fdata[co];
+    }
+    char bb[220];
+    snprintf(bb, sizeof(bb), "%s_ps", bname);
+    int bbuf = weightFp32(b, bb, bias, Npad);
+    free(bias);
+
+    int tmp = newBuffer(b, (int64_t)M * Nout);
+    int obuf = newBuffer(b, (int64_t)Cout * M * 4);
+    setSlot(b, out, obuf, 0);
+    const char* alias = siluAlias(b, out);
+    if (alias != NULL) setSlot(b, alias, obuf, 0);
+
+    int pc1[] = {M, Kpad, Npad, M, Nout, 0, xs->off, M, 0};
+    int bufs1[] = {xs->res, wbuf, tmp, bbuf};
+    opEmit(b, "CONV1x1-Q16", bufs1, 4, pc1, 9, Npad / 32, M / 16, 1, layer);
+
+    int pc2[] = {Cout, Hin, Win, 0, 0};
+    int bufs2[] = {tmp, obuf};
+    opEmit(b, "PixelShuffle2x", bufs2, 2, pc2, 5, (int)ceildiv((int64_t)Cout * M * 4, 256), 1, 1, layer);
+}
+
 static void emitMaxpool(builder* b, const onnx_node* n, int layer) {
     const char* x = n->inputs[0];
     const char* out = n->outputs[0];
@@ -895,11 +1017,38 @@ static void emitResize(builder* b, const onnx_node* n, int layer) {
     }
     int C = (int)osp->d[1], H = (int)osp->d[2], W = (int)osp->d[3];
     int Hin = (int)xsp->d[2], Win = (int)xsp->d[3];
+    int steps = 0;
+    while (Hin << steps < H || Win << steps < W) steps++;
+    if ((Hin << steps) != H || (Win << steps) != W || (int)xsp->d[1] != C) {
+        fail(b, "unsupported resize factor");
+        return;
+    }
+    if (steps == 0) {
+        setSlot(b, out, xs->res, xs->off);
+        return;
+    }
     int obuf = newBuffer(b, (int64_t)C * H * W);
     setSlot(b, out, obuf, 0);
-    int pc[] = {C, Hin, Win, xs->off, 0};
-    int bufs[] = {xs->res, obuf};
-    opEmit(b, "Upsample2x", bufs, 2, pc, 5, (int)ceildiv((int64_t)C * H * W, 256), 1, 1, layer);
+    int srcRes = xs->res;
+    int srcOff = xs->off;
+    int srcH = Hin;
+    int srcW = Win;
+    for (int s = 0; s < steps; s++) {
+        int dstRes = obuf;
+        int dstOff = 0;
+        if (s + 1 < steps) {
+            dstRes = newBuffer(b, (int64_t)C * (srcH * 2) * (srcW * 2));
+            dstOff = 0;
+        }
+        int pc[] = {C, srcH, srcW, srcOff, dstOff};
+        int bufs[] = {srcRes, dstRes};
+        opEmit(b, "Upsample2x", bufs, 2, pc, 5,
+               (int)ceildiv((int64_t)C * (srcH * 2) * (srcW * 2), 256), 1, 1, layer);
+        srcRes = dstRes;
+        srcOff = dstOff;
+        srcH *= 2;
+        srcW *= 2;
+    }
 }
 
 static void emitConcat(builder* b, const onnx_node* n, int layer) {
@@ -1196,6 +1345,39 @@ static void emitAttention(builder* b, const onnx_node* softmax, int layer) {
     addName(&b->handled, &b->nHandled, reshape_v->name);
 }
 
+static const char* findProto(builder* b) {
+    onnx_model* m = b->onm;
+    for (int i = 0; i < m->nOutputs; i++) {
+        if (m->outputs[i].nDims == 4) return m->outputs[i].name;
+    }
+    return NULL;
+}
+
+static void emitMaskOps(builder* b) {
+    graph_plan* p = b->plan;
+    int C = p->protoChannels;
+    int H = p->protoHeight;
+    int W = p->protoWidth;
+    int N = MASK_LIMIT;
+    b->maskCoeffRes = newBuffer(b, (int64_t)N * C);
+    b->maskBoxRes = newBuffer(b, (int64_t)N * 4);
+    b->maskFloatRes = newBuffer(b, (int64_t)N * H * W);
+    b->maskOutRes = newBufferElem(b, (int64_t)N * MASK_GRID * MASK_GRID, 1);
+    p->maskRes = b->maskOutRes;
+    p->maskCoeffRes = b->maskCoeffRes;
+    p->maskBoxRes = b->maskBoxRes;
+
+    int pc1[] = {C, H, W, N};
+    int bufs1[] = {p->protoRes, b->maskCoeffRes, b->maskFloatRes};
+    opEmit(b, "MaskMatmul", bufs1, 3, pc1, 4,
+           (int)ceildiv((int64_t)H * W, 16), (int)ceildiv((int64_t)N, 16), 1, -1);
+
+    int pc2[] = {W, H, MASK_GRID, MASK_GRID, N};
+    int bufs2[] = {b->maskFloatRes, b->maskBoxRes, b->maskOutRes};
+    opEmit(b, "MaskRender", bufs2, 3, pc2, 5,
+           (int)ceildiv((int64_t)MASK_GRID, 16), (int)ceildiv((int64_t)MASK_GRID, 16), N, -1);
+}
+
 static void build(builder* b) {
     graph_plan* p = b->plan;
     detectSilu(b);
@@ -1204,9 +1386,18 @@ static void build(builder* b) {
         fail(b, "cannot locate prediction tensor");
         return;
     }
+    const char* proto = findProto(b);
+    if (proto != NULL && strcmp(proto, pred) == 0) proto = NULL;
+
+    const char* roots[2];
+    int rootEnd[2];
+    roots[0] = pred;
+    roots[1] = proto;
+    int nRoots = proto != NULL ? 2 : 1;
     int* order = NULL;
     int nOrder = 0;
-    collect(b, pred, &order, &nOrder);
+    collect(b, roots, nRoots, rootEnd, &order, &nOrder);
+    int nDetect = rootEnd[0];
 
     triggerEnt* triggers = NULL;
     int nTrig = 0;
@@ -1245,7 +1436,9 @@ static void build(builder* b) {
     int ibuf = newBuffer(b, prodAll(*ish));
     setSlot(b, images, ibuf, 0);
 
+    p->maskOpStart = -1;
     for (int idx = 0; idx < nOrder; idx++) {
+        if (idx == nDetect && p->maskOpStart < 0) p->maskOpStart = p->opCount;
         int ni = order[idx];
         const onnx_node* n = &b->onm->nodes[ni];
         if (isHandled(b, n->name) || isSkip(b, n->name)) continue;
@@ -1257,6 +1450,7 @@ static void build(builder* b) {
         }
         const char* t = n->opType;
         if (strcmp(t, "Conv") == 0) emitConv(b, n, idx);
+        else if (strcmp(t, "ConvTranspose") == 0) emitConvTranspose(b, n, idx);
         else if (strcmp(t, "MaxPool") == 0) emitMaxpool(b, n, idx);
         else if (strcmp(t, "Resize") == 0) emitResize(b, n, idx);
         else if (strcmp(t, "Concat") == 0) emitConcat(b, n, idx);
@@ -1269,6 +1463,7 @@ static void build(builder* b) {
     }
     free(order);
     free(triggers);
+    if (p->maskOpStart < 0) p->maskOpStart = p->opCount;
 
     shp* psh = shapeOf(b, pred);
     slotEnt* pslot = slotOf(b, pred);
@@ -1281,8 +1476,31 @@ static void build(builder* b) {
     p->outChannels = (int)psh->d[1];
     p->outAnchors = (int)psh->d[2];
     p->outBoxes = 4;
-    p->outClasses = (int)psh->d[1] - 4;
     p->outTopk = 300;
+    p->hasProto = 0;
+    if (proto != NULL) {
+        shp* msh = shapeOf(b, proto);
+        slotEnt* mslot = slotOf(b, proto);
+        if (msh == NULL || mslot == NULL || msh->n != 4) {
+            fail(b, "missing prototype output");
+            return;
+        }
+        p->hasProto = 1;
+        p->protoRes = mslot->res;
+        p->protoChannels = (int)msh->d[1];
+        p->protoHeight = (int)msh->d[2];
+        p->protoWidth = (int)msh->d[3];
+        p->maxMasks = MASK_LIMIT;
+        p->outClasses = (int)psh->d[1] - 4 - p->protoChannels;
+        if (p->outClasses < 0) {
+            fail(b, "prediction does not contain mask channels");
+            return;
+        }
+    } else {
+        p->outClasses = (int)psh->d[1] - 4;
+    }
+    if (p->hasProto) emitMaskOps(b);
+    if (b->onm->namesValue != NULL) p->namesValue = strdup(b->onm->namesValue);
 
     p->tensorCount = b->nSlot;
     p->tensorNames = (char**)calloc((size_t)b->nSlot, sizeof(char*));
@@ -1336,5 +1554,6 @@ void freePlan(graph_plan* plan) {
     free(plan->tensorNames);
     free(plan->tensorRes);
     free(plan->tensorOff);
+    free(plan->namesValue);
     memset(plan, 0, sizeof(*plan));
 }

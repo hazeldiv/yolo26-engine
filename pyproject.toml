@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yolo26vk"
+version = "0.1.0"
+description = "Vulkan compute inference engine for YOLO26"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dependencies = ["numpy"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+]
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+packages = ["yolo26vk"]
+
+[tool.setuptools.package-data]
+yolo26vk = ["yolo26.dll", "shader/*.spv"]

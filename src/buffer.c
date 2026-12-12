@@ -252,6 +252,72 @@ void releaseStaging(VkDevice device, buffer* buf) {
     }
 }
 
+void readBufferRange(VkDevice device, VkPhysicalDevice physicalDevice, VkQueue queue, buffer buf,
+                     int64_t offset, int64_t size, void* output) {
+    if (size <= 0) return;
+    if (buf.mappedMemory != NULL) {
+        memcpy(output, (const unsigned char*)buf.mappedMemory + offset, (size_t)size);
+        return;
+    }
+    VkBufferCreateInfo stagingInfo = {0};
+    stagingInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    stagingInfo.size = size;
+    stagingInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VkBuffer staging;
+    if (vkCreateBuffer(device, &stagingInfo, NULL, &staging) != VK_SUCCESS) return;
+    VkMemoryRequirements memReqs;
+    vkGetBufferMemoryRequirements(device, staging, &memReqs);
+    VkPhysicalDeviceMemoryProperties memProperties;
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
+    uint32_t memType;
+    for (memType = 0; memType < memProperties.memoryTypeCount; memType++) {
+        if ((memReqs.memoryTypeBits & (1 << memType)) && (memProperties.memoryTypes[memType].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))) break;
+    }
+    VkMemoryAllocateInfo allocInfo = {0};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.allocationSize = memReqs.size;
+    allocInfo.memoryTypeIndex = memType;
+    VkDeviceMemory stagingMem;
+    if (vkAllocateMemory(device, &allocInfo, NULL, &stagingMem) != VK_SUCCESS) {
+        vkDestroyBuffer(device, staging, NULL);
+        return;
+    }
+    vkBindBufferMemory(device, staging, stagingMem, 0);
+    VkCommandPool pool;
+    VkCommandPoolCreateInfo poolInfo = {0};
+    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.queueFamilyIndex = 0;
+    vkCreateCommandPool(device, &poolInfo, NULL, &pool);
+    VkCommandBuffer cmd;
+    VkCommandBufferAllocateInfo cmdInfo = {0};
+    cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cmdInfo.commandPool = pool;
+    cmdInfo.commandBufferCount = 1;
+    vkAllocateCommandBuffers(device, &cmdInfo, &cmd);
+    VkCommandBufferBeginInfo beginInfo = {0};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &beginInfo);
+    VkBufferCopy copyRegion = {0};
+    copyRegion.srcOffset = (VkDeviceSize)offset;
+    copyRegion.size = (VkDeviceSize)size;
+    vkCmdCopyBuffer(cmd, buf.buffer, staging, 1, &copyRegion);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo submitInfo = {0};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &cmd;
+    vkQueueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE);
+    vkQueueWaitIdle(queue);
+    vkDestroyCommandPool(device, pool, NULL);
+    void* mapped;
+    vkMapMemory(device, stagingMem, 0, (VkDeviceSize)size, 0, &mapped);
+    memcpy(output, mapped, (size_t)size);
+    vkUnmapMemory(device, stagingMem);
+    vkDestroyBuffer(device, staging, NULL);
+    vkFreeMemory(device, stagingMem, NULL);
+}
+
 void readBuffer(VkDevice device, VkPhysicalDevice physicalDevice, VkQueue queue, buffer buf, void* output) {
     if (buf.mappedMemory != NULL) {
         memcpy(output, buf.mappedMemory, buf.size);

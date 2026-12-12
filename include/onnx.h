@@ -35,6 +35,12 @@ typedef struct onnx_tensor {
     int64_t* idata;
 } onnx_tensor;
 
+typedef struct onnx_value {
+    char* name;
+    int64_t* dims;
+    int nDims;
+} onnx_value;
+
 typedef struct onnx_model {
     onnx_node* nodes;
     int nNodes;
@@ -43,6 +49,9 @@ typedef struct onnx_model {
     char* inputName;
     int64_t* inputDims;
     int nInputDims;
+    onnx_value* outputs;
+    int nOutputs;
+    char* namesValue;
 } onnx_model;
 
 int onnxLoad(const char* path, onnx_model* m);

@@ -14,8 +14,8 @@ static int cmpDesc(const void* a, const void* b) {
     return 0;
 }
 
-int yoloDecode(const float* pred, int channels, int anchors, int boxes, int classes,
-               int topk, yolo_detection* dets, int maxDets) {
+int yoloDecodeIdx(const float* pred, int channels, int anchors, int boxes, int classes,
+                  int topk, yolo_detection* dets, int* idx, int maxDets) {
     (void)channels;
     int nc = classes;
     int k1 = anchors < topk ? anchors : topk;
@@ -55,8 +55,14 @@ int yoloDecode(const float* pred, int channels, int anchors, int boxes, int clas
         dets[j].y2 = pred[(size_t)3 * anchors + a];
         dets[j].score = stage2[j].s;
         dets[j].cls = c;
+        if (idx != NULL) idx[j] = a;
     }
     free(stage1);
     free(stage2);
     return k2;
+}
+
+int yoloDecode(const float* pred, int channels, int anchors, int boxes, int classes,
+               int topk, yolo_detection* dets, int maxDets) {
+    return yoloDecodeIdx(pred, channels, anchors, boxes, classes, topk, dets, NULL, maxDets);
 }

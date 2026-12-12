@@ -189,6 +189,50 @@ passed on noise because those logits are ~0):
 Regression after the fixes (random-input tensor compare): class max abs err n 6e-6 / s 6e-6 / m 3e-6.
 
 
+## Segmentation (YOLO26-seg)
+
+The same `.onnx` front-end handles instance segmentation (`yolo26*-seg`); nothing is exported or
+converted differently. What was added:
+
+1. **Graph outputs are parsed.** `onnx.c` now reads `GraphProto.output` (field 12) into
+   `onnx_model.outputs`, so the compiler can tell a `[1, C, A]` detection head from a `[1, M, h, w]`
+   prototype tensor. `findProto` picks the 4-D output; `nm` is its channel count.
+2. **Two-root lowering.** `collect()` walks ancestors of both the prediction tensor and the
+   prototype tensor with one shared `seen` set, prediction first. Shared backbone nodes are emitted
+   once; only the prototype-specific branch is appended. `graph_plan.maskOpStart` records where that
+   branch begins, so `graph.c` can split the op list into the detection graph and the mask graph.
+3. **`ConvTranspose`** (the `Proto.upsample` layer, 64→64, k=2, s=2, p=0) is lowered to
+   `CONV1x1-Q16` + `PixelShuffle2x`: the deconvolution weights `[Cin][Cout][2][2]` are repacked as a
+   1×1 weight whose column `co*4 + ky*2 + kx` holds `W[ci][co][ky][kx]`, the bias is replicated four
+   times, and a pixel-shuffle pass writes `[4C, H, W] → [C, 2H, 2W]`. Other deconvolution variants
+   fail the build with an explicit message.
+4. **`Resize` by 4×.** `Proto26.feat_refine` upsamples P5 by 4 before adding it to P3; `emitResize`
+   now emits a chain of `Upsample2x` passes for any power-of-two factor instead of assuming 2.
+5. **Mask kernels.** `MaskMatmul` computes `coeffs @ prototypes` (`[32, 32] × [32, 160, 160]`), and
+   `MaskRender` does the bilinear 160→640 upsample, the `> 0` threshold and the box crop, writing
+   `uint8` directly. Both dispatch a fixed 32 rows, so the op list is never re-recorded; rows beyond
+   the detection count use zeroed coefficients and boxes and come out empty.
+6. **Host side.** The coefficient and box buffers are `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`,
+   so the per-frame parameter upload is a `memcpy`. Masks are read back with `readBufferRange`, which
+   copies only the `n` rows that exist instead of the whole 13 MB buffer.
+
+`yoloDecodeIdx` is the decode used by segmentation: it is `yoloDecode` plus the anchor index of each
+detection, which is what maps a detection to its `pred[(4 + nc + m) * A + anchor]` coefficient row.
+The mask coefficients live in the same `[1, 4 + nc + nm, 8400]` prediction tensor the detect path
+already reads, so no extra GPU work is needed to obtain them.
+
+Validation on `model/foxhole-road-seg.pt` (nc=1, nm=32, npr=64):
+
+| Check | Result |
+|---|---|
+| prediction tensor vs ONNX Runtime | box 1.04 px max, class 3e-5, coefficients 0.022 |
+| prototype tensor vs ONNX Runtime | 0.004 relative |
+| mask IoU vs `process_mask` on identical input (conf ≥ 0.1) | 0.9967 / 0.9937 |
+| detect models (n / s / m) after the change | plans and tensor errors byte-identical |
+
+Cost: the prototype branch plus both mask kernels is roughly the same as the detection graph of the
+same size, and only runs when `detect` is called on a segmentation model.
+
 ## Architecture
 
 ### ONNX front-end (`src/onnx.c`, `src/compile.c`)
@@ -196,11 +240,14 @@ The engine consumes the `.onnx` file directly; there is no offline export step.
 1. `onnx.c` — a minimal protobuf reader (varint + length-delimited fields). It walks
    `ModelProto → graph → node/initializer/input` and extracts nodes (op type, inputs, outputs,
    attributes), initializers (float32 / int64 tensors) and the input shape. Nodes and attributes are
-   the only protobuf messages parsed; the 800-entry `value_info` table is ignored.
+   the only protobuf messages parsed; the 800-entry `value_info` table is ignored. The file is
+   memory-mapped (`CreateFileMapping`/`MapViewOfFile`) rather than read into the heap, so loading a
+   40–80 MB model does not need a matching transient allocation (a plain `malloc` of the whole file
+   fails with `ENOMEM` when RAM is tight, e.g. with `torch` loaded and a game running).
 2. `compile.c` — a C port of the previous Python lowering, run at load time:
-   - **Static shape inference** for every op present (Conv, MaxPool, Resize, Concat, Split, Reshape,
-     Transpose, MatMul, Softmax, Slice, Unsqueeze, Expand, GatherElements, Flatten, TopK, ReduceMax,
-     elementwise, …). The 640×640 input makes all shapes static.
+   - **Static shape inference** for every op present (Conv, ConvTranspose, MaxPool, Resize, Concat,
+     Split, Reshape, Transpose, MatMul, Softmax, Slice, Unsqueeze, Expand, GatherElements, Flatten,
+     TopK, ReduceMax, elementwise, …). The 640×640 input makes all shapes static.
    - **Lowering**: `Conv → Sigmoid → Mul` is fused into a SiLU epilogue; Conv 3×3 (Cin multiple of 16)
      → `Pad` + `CONV3x3-Q16` (implicit GEMM reading the padded NCHW input, stride 1 or 2); the Cin=3
      stem → `Im2col` + `CONV-GEMM-Q16`; Conv 1×1 → `CONV1x1-Q16` (reads NCHW directly as the
@@ -234,9 +281,10 @@ for this comparison.
   The output tensor is host-visible/host-cached for zero-submit readback.
 - `decode.c` — CPU two-stage top-300 (per-anchor max → top anchors → top anchor/class pairs) matching
   the in-graph ONNX TopK, producing `[x1,y1,x2,y2,score,cls]`.
-- `yolo.c` — the C-ABI DLL (`yolo26.dll`): `yolo_open` / `yolo_infer` / `yolo_close` / `yolo_last_error`.
+- `yolo.c` — the C-ABI DLL (`yolo26.dll`): `yolo_open` / `yolo_infer` / `yolo_close` / `yolo_last_error`,
+  plus `yolo_task` / `yolo_mask_info` / `yolo_infer_seg` / `yolo_read_masks` for segmentation.
 - `test_main.c` — CLI harness (`--bench`, `--timing`, `--input`, `--dump`, `--dump-tensor`,
-  `--dump-plan`, `--meminfo`).
+  `--dump-proto`, `--dump-plan`, `--meminfo`).
 
 Load time (ONNX parse + shape inference + lowering + weight repack + upload) is a one-time cost:
 n ≈ 0.7 s, s ≈ 0.95 s, m ≈ 1.6 s.
@@ -245,15 +293,39 @@ n ≈ 0.7 s, s ≈ 0.95 s, m ≈ 1.6 s.
 `Pad` (zero-border NCHW), `CONV3x3-Q16` (implicit 3×3 GEMM reading the padded NCHW input directly,
 128-thread 16×32 tile, fused bias+SiLU), `CONV-GEMM-Q16` (im2col GEMM, used only for the Cin=3 stem),
 `CONV1x1-Q16` (transposed-A NCHW GEMM, 128-thread), `CONV-GEMM-FF32` (generic fp32 matmul), `DWConv`,
-`MaxPool`, `Upsample2x`, `Elementwise` (add/sub/mul/sigmoid/scale/copy with broadcast periods),
-`ConcatA` (fused anchor-axis concat of up to 3 sources), `Softmax`, `Transpose2D`.
-`Im2col` remains for the stem. GEMM workgroups are 128 threads (2 waves) for SIMD occupancy.
+`MaxPool`, `Upsample2x`, `PixelShuffle2x`, `Elementwise` (add/sub/mul/sigmoid/scale/copy with broadcast
+periods), `ConcatA` (fused anchor-axis concat of up to 3 sources), `Softmax`, `Transpose2D`,
+`MaskMatmul` and `MaskRender` (segmentation). `Im2col` remains for the stem. GEMM workgroups are
+128 threads (2 waves) for SIMD occupancy.
 
 ### Python (`python/yolo26vk`)
-`Detector(onnx_path, shader_dir=..., dll_path=...)` → `detect(image)` returns an `[N,6]` array in
-original image coordinates. `infer_chw(chw)` takes an already-letterboxed `[3,640,640]` float array
-and skips the preprocessing. Letterbox + inverse box scaling in Python; tensor-in / detections-out via
-`ctypes` (GIL released during the call). `python/bench.py` benchmarks both entry points.
+`Detector(onnx_path)` → `detect(image, conf=0.25)` (also `det(image, conf=...)`, matching the
+ultralytics `YOLO(model)(image)` idiom) returns a **list of `Results`**
+(`results[0]`), matching the ultralytics `YOLO(model)(image)` interface: `.boxes` with
+`.xyxy/.xywh/.xyxyn/.xywhn/.conf/.cls/.data/.orig_shape`, `.names` (parsed from the ONNX
+`metadata_props`), `.orig_img`, `.path`, `.speed`, `.verbose()`, `.plot()`, `.save()`, `.tojson()`.
+`Detector.task` is `'detect'` or `'segment'`; segmentation models also expose `.masks` (a `Masks`
+object with `.data`, `.xy`, `.xyn`, `.segments`, `orig_shape`) and `.mask_channels` / `.max_masks`,
+and `.plot()` blends the masks under the boxes.
+`Detector` also accepts a `.pt` file, exporting it to ONNX once (via `ultralytics`) into a
+`<pt_dir>/_engine/` cache that is regenerated when the `.pt` is newer; the DLL itself stays ONNX-only.
+The tensors are a small numpy-backed mimic (`cpu()`/`numpy()`/`tolist()`/`item()`/indexing/scalar
+conversion), so no torch dependency is needed. `detect` accepts a PIL image or a numpy array; numpy
+color input is assumed BGR (OpenCV order, like ultralytics) and flipped to RGB internally, and
+`.orig_img` / `.plot()` are BGR (so `cv2.imwrite`/`VideoWriter` output is correct). `infer_chw(chw)`
+skips preprocessing and returns the raw `[N, 6]` array in
+640-space. The DLL and shader paths are the module constants `yolo26vk.DLL_PATH` / `yolo26vk.SHADER_DIR`.
+Letterbox + inverse box scaling in
+Python; tensor-in / detections-out via `ctypes` (GIL released during the call). `python/bench.py`
+benchmarks both entry points. The preprocess uses `cv2.cvtColor` (BGR↔RGB) and
+`cv2.dnn.blobFromImage` (scale + HWC→CHW) when OpenCV is present, with pure-numpy fallbacks; this cut
+the 1080p preprocess from ~32 ms to ~6 ms (recorder input) / ~17 ms (PIL input), bit-identical output.
+
+`python/capture.py` wraps DXGI Desktop Duplication (`dxcam`, mss fallback) for screen capture;
+`python/record_video.py` (engine) and `python/record_video_ultralytics.py` (ultralytics) are f2-toggled
+screen recorders that write an annotated `.mp4` with an `FPS | grab | detect | encode` overlay.
+`python/record_video_seg.py` and `python/record_video_seg_ultralytics.py` are the segmentation variants:
+same loop, `model/foxhole-road-seg.pt`, masks drawn by `plot()`, and a `masks N` counter in the overlay.
 
 ## Build & run
 
@@ -270,8 +342,11 @@ Python:
 
 ```python
 from yolo26vk import Detector
-det = Detector("model/small.onnx", shader_dir="bin/shader", dll_path="bin/yolo26.dll")
-boxes = det.detect(pil_or_numpy_image)   # -> np.ndarray [N, 6] x1,y1,x2,y2,score,cls
+det = Detector("model/small.onnx")
+r = det(image, conf=0.25)[0]             # ultralytics-style Results
+r.boxes.xyxy.cpu().numpy()               # [N, 4] boxes, original image pixels
+r.boxes.conf.cpu().numpy()               # [N] confidences
+r.names                                  # {0: 'scrap', 1: 'player', ...}
 ```
 
 ## Notes & limitations
@@ -284,4 +359,13 @@ boxes = det.detect(pil_or_numpy_image)   # -> np.ndarray [N, 6] x1,y1,x2,y2,scor
   Cin=3 stem. The GEMMs run 128-thread workgroups for SIMD occupancy (the dominant lever); a
   smaller N-tile was measured slower, so the 16×32 tile is kept.
 - No NMS is needed — the YOLO26 one-to-one head is end-to-end.
-- Single queue, serialized ops (global write→read barrier between every op), one `execute()` per frame.
+- Segmentation masks are decoded at 160×160 and rendered at **640×640** (the square canvas the engine
+  always feeds the model). ultralytics may letterbox to a rectangular canvas such as 384×640
+  (`LetterBox(auto=True)`), which shifts scores slightly; on `foxhole-road-seg` the top road score is
+  0.24 on the square canvas, so `conf` may need lowering relative to a `.pt` predict run.
+- At most `max_masks` (32) masks are rendered per frame; detections beyond the cap are dropped.
+- Single queue, serialized ops (global write→read barrier between every op), one `execute()` per frame
+  (two for segmentation, since the prototype branch and mask kernels run as a separate submission).
+- One model per process. `engine/dispatch.c` keeps the pipeline and descriptor caches in file-static
+  globals keyed by shader name and buffer handles, so a second `yolo_open` in the same process reuses
+  pipelines built for the first device and deadlocks. Load models in separate processes.
