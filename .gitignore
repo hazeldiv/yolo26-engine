@@ -2,7 +2,7 @@ bin
 build
 engine_model
 model
-python
 tools
 dist
 videos
+python/__pycache__
