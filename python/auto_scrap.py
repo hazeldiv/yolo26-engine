@@ -125,7 +125,7 @@ def stop_all():
     for k in ["w", "a", "s", "d"]:
         release(k)
 
-def color_match(c, n, r=3):
+def color_match(c, n, r=6):
     return (c[0] > n-r and c[1] > n-r and c[2] > n-r) and (c[0] < n+r and c[1] < n+r and c[2] < n+r)
 
 def is_still_mining():
@@ -218,6 +218,7 @@ def main():
         # -----------------------------------
         # MINING SECTION
         # -----------------------------------
+        print("is mining", is_still_mining())
         if correct_pos:
             now = datetime.now()
             time_string = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -225,6 +226,7 @@ def main():
             release_wasd()
             # Face the node before swinging: put the cursor on the box, give the
             # character a moment to turn, then hold left-click.
+            print("test 1")
             pyautogui.moveTo(node_position[0], node_position[1], duration=0.08)
             time.sleep(0.15)
             pyautogui.mouseDown(button='left')
@@ -237,6 +239,10 @@ def main():
                 time.sleep(0.15)
                 pyautogui.mouseDown(button='left')
                 time.sleep(0.8)
+                temp_key = ["w", "a", "s", "d"][random.randint(0,3)]
+                press(temp_key)
+                time.sleep(0.3)
+                release(temp_key)
             # if not is_still_mining():
             #     pyautogui.mouseDown(button='right')
 

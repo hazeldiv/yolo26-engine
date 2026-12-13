@@ -56,6 +56,7 @@ typedef struct graph_plan {
 } graph_plan;
 
 int compileOnnx(const char* onnxPath, graph_plan* plan);
+int compileOnnxEx(const char* onnxPath, graph_plan* plan, int useCoop);
 void freePlan(graph_plan* plan);
 const char* compileLastError(void);
 

@@ -69,6 +69,23 @@ GPU time breakdown after optimization (`--timing`, op-time only, sum of per-op t
 | Elementwise + ConcatA (residuals, concat, head decode) | 0.3 ms | 0.6 ms | 1.9 ms |
 | im2col + CONV-GEMM-Q16 (stem only) | 1.0 ms | 0.3 ms | 0.5 ms |
 
+## Cooperative matrix (automatic)
+
+`src/device.c` detects `VK_KHR_cooperative_matrix`, enables the feature/extension when the device
+reports the required FP16 16×16×16 tuple (A/B `FLOAT16`, C/result `FLOAT32`, subgroup scope), and
+skips it on unsupported devices or when `YOLO_NO_COOPMAT` is set. The detected capability is passed
+to `compileOnnxEx`, which lowers 1×1, 3×3 and `ConvTranspose` convolutions to
+`CONV1x1-COOP-Q16` / `CONV3x3-COOP-Q16`; the stem and attention GEMMs keep the existing kernels.
+Coop builds pack weights as plain `[Kpad][Npad]` FP16, so `coopMatLoad` reads them directly from
+VRAM. Each 64-lane subgroup computes a 16×32 output tile as two 16×16 FP16 cooperative matrices
+with FP32 accumulators; FP32 activations are converted/staged to a 16-byte-aligned shared FP16 tile,
+and the epilogue keeps bias, SiLU, `colOff` and `Ntrue` clamping.
+
+On the Radeon 860M (subgroup 64) with the custom YOLO26s model, wall-clock per frame dropped from
+37.0–37.6 ms to 24.4–25.5 ms. Per-op timestamp totals: 3×3 conv 12.2 → 7.1 ms, 1×1 conv 11.4 →
+7.1 ms. Detections match the fallback path within FP16 activation rounding (boxes ≤0.1 px, scores
+≤0.006 on the test frame); `YOLO_NO_COOPMAT=1` restores exact fallback behavior.
+
 ## Optimization pass (Tier 2 GPU GEMM + Tier 3 exporter)
 
 Profiling showed the three GEMM kernels at ~1 TFLOP (16% of the RX 580's ~6 TFLOPS) and ~125 GB/s.

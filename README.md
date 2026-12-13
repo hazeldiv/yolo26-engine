@@ -130,6 +130,18 @@ Segmentation adds the prototype branch plus the two mask kernels, which costs ro
 detection graph of the same size again; the masks themselves are only computed when `detect` runs on a
 segmentation model.
 
+## Cooperative matrix (automatic)
+
+When the device exposes `VK_KHR_cooperative_matrix` with an FP16 16×16×16 subgroup-scope property
+(A/B `FLOAT16`, C/result `FLOAT32`), 1×1 and 3×3 convolutions and `ConvTranspose` are lowered to
+`CONV1x1-COOP-Q16` / `CONV3x3-COOP-Q16`. These are FP16 tensor-core GEMMs with FP32 accumulation;
+the stem (im2col) and attention GEMMs keep their existing kernels.
+
+Detection and feature enabling happen at device creation, and the compiler picks the coop variants
+automatically. Unsupported devices keep the original Q16 path. Set `YOLO_NO_COOPMAT=1` to force the
+fallback. On the Radeon 860M (subgroup 64), the custom Foxhole model runs about 24–25 ms/frame with
+coop versus 37–38 ms without.
+
 ## Layout
 
 - `pyproject.toml`, `python/package.py` — wheel packaging (`python\package.py` rebuilds `dist\*.whl`)

@@ -7,14 +7,16 @@
 int graphLoad(yolo_graph* g, const char* onnxPath, const char* shaderDir) {
     memset(g, 0, sizeof(*g));
 
-    graph_plan plan;
-    if (compileOnnx(onnxPath, &plan) != 0) {
-        fprintf(stderr, "Error: %s\n", compileLastError());
-        return -1;
-    }
-
     g->sess = createSession();
     if (shaderDir != NULL) setShaderRootDir(shaderDir);
+
+    graph_plan plan;
+    if (compileOnnxEx(onnxPath, &plan, g->sess.dev.coopMatrix) != 0) {
+        fprintf(stderr, "Error: %s\n", compileLastError());
+        destroySession(g->sess);
+        memset(g, 0, sizeof(*g));
+        return -1;
+    }
 
     int nAct = 0;
     int nWgt = 0;

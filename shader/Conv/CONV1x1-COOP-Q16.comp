@@ -1,0 +1,83 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform P {
+    uint M; uint Ktrue; uint Kpad; uint Npad;
+    uint Cstride; uint Ntrue; uint colOff; uint Aoff;
+    uint Astride; uint flags;
+} p;
+
+layout(set = 0, binding = 0) readonly restrict buffer MatrixA { float A[]; };
+layout(set = 0, binding = 1) readonly restrict buffer MatrixB { float16_t B[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer MatrixC { float C[]; };
+layout(set = 0, binding = 3) readonly restrict buffer MatrixR { float R[]; };
+
+shared uvec4 Ash[32];
+shared vec4 Csh[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.y * 16u;
+    uint n0 = gl_WorkGroupID.x * 32u;
+    if (m0 >= p.M) return;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Aw0;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Aw1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Bm;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C0;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C1;
+
+    C0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    C1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint kt = 0u; kt < p.Kpad; kt += 16u) {
+        for (uint i = tid; i < 128u; i += 64u) {
+            uint h0 = i * 2u;
+            uint h1 = h0 + 1u;
+            uint k0 = h0 / 16u;
+            uint r0 = h0 - k0 * 16u;
+            uint k1 = h1 / 16u;
+            uint r1 = h1 - k1 * 16u;
+            uint kk0 = kt + k0;
+            uint kk1 = kt + k1;
+            uint mg0 = m0 + r0;
+            uint mg1 = m0 + r1;
+            float v0 = 0.0;
+            float v1 = 0.0;
+            if (kk0 < p.Ktrue && mg0 < p.M) v0 = A[p.Aoff + kk0 * p.Astride + mg0];
+            if (kk1 < p.Ktrue && mg1 < p.M) v1 = A[p.Aoff + kk1 * p.Astride + mg1];
+            Ash[i / 4u][i % 4u] = packHalf2x16(vec2(v0, v1));
+        }
+        barrier();
+
+        coopMatLoad(Aw0, B, kt * p.Npad + n0, p.Npad, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(Aw1, B, kt * p.Npad + n0 + 16u, p.Npad, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(Bm, Ash, 0u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+        C0 = coopMatMulAdd(Aw0, Bm, C0);
+        C1 = coopMatMulAdd(Aw1, Bm, C1);
+        barrier();
+    }
+
+    coopMatStore(C0, Csh, 0u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C1, Csh, 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    for (uint i = tid; i < 512u; i += 64u) {
+        uint t = i / 256u;
+        uint r = i - t * 256u;
+        uint n = r / 16u;
+        uint m = r - n * 16u;
+        uint ng = n0 + t * 16u + n;
+        uint mg = m0 + m;
+        if (ng < p.Ntrue && mg < p.M) {
+            float v = Csh[i / 4u][i % 4u] + R[ng];
+            if ((p.flags & 1u) != 0u) v = v / (1.0 + exp(-v));
+            C[(p.colOff + ng) * p.Cstride + mg] = v;
+        }
+    }
+}

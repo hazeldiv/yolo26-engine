@@ -77,6 +77,7 @@ typedef struct {
     int failed;
     char err[256];
     int64_t wblobCap;
+    int useCoop;
 } builder;
 
 static char g_error[256] = "";
@@ -293,6 +294,18 @@ static int weightBlock16(builder* b, const char* name, const float* W2, int K, i
                 float v = (i < K && nn < Cout) ? W2[(int64_t)i * Cout + nn] : 0.0f;
                 out[((int64_t)g * Npad + nn) * 8 + j] = floatToHalf(v);
             }
+        }
+    }
+    int r = addWeight(b, name, out, (int64_t)Kpad * Npad * 2);
+    free(out);
+    return r;
+}
+
+static int weightFp16KxN(builder* b, const char* name, const float* W2, int K, int Cout, int Kpad, int Npad) {
+    unsigned short* out = (unsigned short*)calloc((size_t)Kpad * Npad, 2);
+    for (int k = 0; k < K; k++) {
+        for (int n = 0; n < Cout; n++) {
+            out[(int64_t)k * Npad + n] = floatToHalf(W2[(int64_t)k * Cout + n]);
         }
     }
     int r = addWeight(b, name, out, (int64_t)Kpad * Npad * 2);
@@ -860,9 +873,19 @@ static void emitConv(builder* b, const onnx_node* n, int layer) {
                 }
             }
         }
+        int coop = b->useCoop && (M % 16 == 0);
+        int coop1x1 = coop && k == 1;
+        int coop3x3 = coop && k == 3 && Cin % 16 == 0;
+        int coopWeight = coop1x1 || coop3x3;
         char wb[220];
-        snprintf(wb, sizeof(wb), "%s_b16", wname);
-        int wbuf = weightBlock16(b, wb, W2, K, Cout, Kpad, Npad);
+        int wbuf;
+        if (coopWeight) {
+            snprintf(wb, sizeof(wb), "%s_coop", wname);
+            wbuf = weightFp16KxN(b, wb, W2, K, Cout, Kpad, Npad);
+        } else {
+            snprintf(wb, sizeof(wb), "%s_b16", wname);
+            wbuf = weightBlock16(b, wb, W2, K, Cout, Kpad, Npad);
+        }
         free(W2);
         float* bias = (float*)calloc((size_t)Npad, 4);
         memcpy(bias, bt->fdata, (size_t)Cout * 4);
@@ -872,9 +895,15 @@ static void emitConv(builder* b, const onnx_node* n, int layer) {
         free(bias);
 
         if (k == 1) {
-            int pc[] = {M, Kpad, Npad, M, Cout, 0, xs->off, Hin * Win, flags};
-            int bufs[] = {xs->res, wbuf, obuf, bbuf};
-            opEmit(b, "CONV1x1-Q16", bufs, 4, pc, 9, Npad / 32, M / 16, 1, layer);
+            if (coop1x1) {
+                int pc[] = {M, K, Kpad, Npad, M, Cout, 0, xs->off, Hin * Win, flags};
+                int bufs[] = {xs->res, wbuf, obuf, bbuf};
+                opEmit(b, "CONV1x1-COOP-Q16", bufs, 4, pc, 10, Npad / 32, M / 16, 1, layer);
+            } else {
+                int pc[] = {M, Kpad, Npad, M, Cout, 0, xs->off, Hin * Win, flags};
+                int bufs[] = {xs->res, wbuf, obuf, bbuf};
+                opEmit(b, "CONV1x1-Q16", bufs, 4, pc, 9, Npad / 32, M / 16, 1, layer);
+            }
         } else if (Cin % 16 == 0) {
             int Hp = Hin + 2 * pad;
             int Wp = Win + 2 * pad;
@@ -883,7 +912,11 @@ static void emitConv(builder* b, const onnx_node* n, int layer) {
             opEmit(b, "Pad", bufs1, 2, pc1, 6, (int)ceildiv((int64_t)Cin * Hp * Wp, 256), 1, 1, layer);
             int pc2[] = {M, Kpad, Npad, M, Cout, 0, 0, Cin, Hp, Wp, W, stride, flags};
             int bufs2[] = {b->padRes, wbuf, obuf, bbuf};
-            opEmit(b, "CONV3x3-Q16", bufs2, 4, pc2, 13, Npad / 32, M / 16, 1, layer);
+            if (coop3x3) {
+                opEmit(b, "CONV3x3-COOP-Q16", bufs2, 4, pc2, 13, Npad / 32, M / 16, 1, layer);
+            } else {
+                opEmit(b, "CONV3x3-Q16", bufs2, 4, pc2, 13, Npad / 32, M / 16, 1, layer);
+            }
         } else {
             int pc1[] = {Win, Hin, Cin, xs->off, Kpad, stride, pad, W, H};
             int bufs1[] = {xs->res, b->im2colRes};
@@ -955,9 +988,16 @@ static void emitConvTranspose(builder* b, const onnx_node* n, int layer) {
             }
         }
     }
+    int coop = b->useCoop && (M % 16 == 0);
     char wb[220];
-    snprintf(wb, sizeof(wb), "%s_ps", wname);
-    int wbuf = weightBlock16(b, wb, W2, Cin, Nout, Kpad, Npad);
+    int wbuf;
+    if (coop) {
+        snprintf(wb, sizeof(wb), "%s_coop", wname);
+        wbuf = weightFp16KxN(b, wb, W2, Cin, Nout, Kpad, Npad);
+    } else {
+        snprintf(wb, sizeof(wb), "%s_ps", wname);
+        wbuf = weightBlock16(b, wb, W2, Cin, Nout, Kpad, Npad);
+    }
     free(W2);
     float* bias = (float*)calloc((size_t)Npad, 4);
     for (int co = 0; co < Cout; co++) {
@@ -974,9 +1014,14 @@ static void emitConvTranspose(builder* b, const onnx_node* n, int layer) {
     const char* alias = siluAlias(b, out);
     if (alias != NULL) setSlot(b, alias, obuf, 0);
 
-    int pc1[] = {M, Kpad, Npad, M, Nout, 0, xs->off, M, 0};
     int bufs1[] = {xs->res, wbuf, tmp, bbuf};
-    opEmit(b, "CONV1x1-Q16", bufs1, 4, pc1, 9, Npad / 32, M / 16, 1, layer);
+    if (coop) {
+        int pc1[] = {M, Cin, Kpad, Npad, M, Nout, 0, xs->off, M, 0};
+        opEmit(b, "CONV1x1-COOP-Q16", bufs1, 4, pc1, 10, Npad / 32, M / 16, 1, layer);
+    } else {
+        int pc1[] = {M, Kpad, Npad, M, Nout, 0, xs->off, M, 0};
+        opEmit(b, "CONV1x1-Q16", bufs1, 4, pc1, 9, Npad / 32, M / 16, 1, layer);
+    }
 
     int pc2[] = {Cout, Hin, Win, 0, 0};
     int bufs2[] = {tmp, obuf};
@@ -1513,7 +1558,7 @@ static void build(builder* b) {
     }
 }
 
-int compileOnnx(const char* onnxPath, graph_plan* plan) {
+int compileOnnxEx(const char* onnxPath, graph_plan* plan, int useCoop) {
     memset(plan, 0, sizeof(*plan));
     g_error[0] = 0;
     onnx_model m;
@@ -1526,6 +1571,7 @@ int compileOnnx(const char* onnxPath, graph_plan* plan) {
     b.onm = &m;
     b.plan = plan;
     b.zeroRes = -1;
+    b.useCoop = useCoop;
     buildProds(&b);
     inferShapes(&b);
     build(&b);
@@ -1543,6 +1589,10 @@ int compileOnnx(const char* onnxPath, graph_plan* plan) {
         return -1;
     }
     return 0;
+}
+
+int compileOnnx(const char* onnxPath, graph_plan* plan) {
+    return compileOnnxEx(onnxPath, plan, 0);
 }
 
 void freePlan(graph_plan* plan) {

@@ -1,0 +1,108 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform P {
+    uint M; uint Kpad; uint Npad; uint Cstride;
+    uint Ntrue; uint colOff; uint Aoff; uint Cin;
+    uint Hp; uint Wp; uint Wout; uint stride; uint flags;
+} p;
+
+layout(set = 0, binding = 0) readonly restrict buffer MatrixA { float A[]; };
+layout(set = 0, binding = 1) readonly restrict buffer MatrixB { float16_t B[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer MatrixC { float C[]; };
+layout(set = 0, binding = 3) readonly restrict buffer MatrixR { float R[]; };
+
+shared uvec4 Ash[32];
+shared vec4 Csh[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.y * 16u;
+    uint n0 = gl_WorkGroupID.x * 32u;
+    if (m0 >= p.M) return;
+
+    uint cstep = p.Hp * p.Wp;
+    uint h0 = tid * 2u;
+    uint h1 = h0 + 1u;
+    uint h2 = h0 + 128u;
+    uint h3 = h1 + 128u;
+    uint k0 = h0 / 16u;
+    uint k1 = h1 / 16u;
+    uint k2 = h2 / 16u;
+    uint k3 = h3 / 16u;
+    uint r0 = h0 - k0 * 16u;
+    uint r1 = h1 - k1 * 16u;
+    uint r2 = h2 - k2 * 16u;
+    uint r3 = h3 - k3 * 16u;
+    uint mg0 = m0 + r0;
+    uint mg1 = m0 + r1;
+    uint mg2 = m0 + r2;
+    uint mg3 = m0 + r3;
+    uint oy0 = mg0 / p.Wout;
+    uint oy1 = mg1 / p.Wout;
+    uint oy2 = mg2 / p.Wout;
+    uint oy3 = mg3 / p.Wout;
+    uint ox0 = mg0 - oy0 * p.Wout;
+    uint ox1 = mg1 - oy1 * p.Wout;
+    uint ox2 = mg2 - oy2 * p.Wout;
+    uint ox3 = mg3 - oy3 * p.Wout;
+    uint pix0 = oy0 * p.stride * p.Wp + ox0 * p.stride;
+    uint pix1 = oy1 * p.stride * p.Wp + ox1 * p.stride;
+    uint pix2 = oy2 * p.stride * p.Wp + ox2 * p.stride;
+    uint pix3 = oy3 * p.stride * p.Wp + ox3 * p.stride;
+    uint i2 = tid + 64u;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Aw0;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Aw1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Bm;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C0;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C1;
+
+    C0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    C1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint kt = 0u; kt < p.Kpad; kt += 16u) {
+        uint tap = kt / p.Cin;
+        uint c0 = kt - tap * p.Cin;
+        uint ky = tap / 3u;
+        uint kx = tap - ky * 3u;
+        uint kbase = p.Aoff + c0 * cstep + ky * p.Wp + kx;
+        float v0 = A[kbase + k0 * cstep + pix0];
+        float v1 = A[kbase + k1 * cstep + pix1];
+        float v2 = A[kbase + k2 * cstep + pix2];
+        float v3 = A[kbase + k3 * cstep + pix3];
+        Ash[tid / 4u][tid % 4u] = packHalf2x16(vec2(v0, v1));
+        Ash[i2 / 4u][i2 % 4u] = packHalf2x16(vec2(v2, v3));
+        barrier();
+
+        coopMatLoad(Aw0, B, kt * p.Npad + n0, p.Npad, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(Aw1, B, kt * p.Npad + n0 + 16u, p.Npad, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(Bm, Ash, 0u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+        C0 = coopMatMulAdd(Aw0, Bm, C0);
+        C1 = coopMatMulAdd(Aw1, Bm, C1);
+        barrier();
+    }
+
+    coopMatStore(C0, Csh, 0u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C1, Csh, 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    for (uint i = tid; i < 512u; i += 64u) {
+        uint t = i / 256u;
+        uint r = i - t * 256u;
+        uint n = r / 16u;
+        uint m = r - n * 16u;
+        uint ng = n0 + t * 16u + n;
+        uint mg = m0 + m;
+        if (ng < p.Ntrue && mg < p.M) {
+            float v = Csh[i / 4u][i % 4u] + R[ng];
+            if ((p.flags & 1u) != 0u) v = v / (1.0 + exp(-v));
+            C[(p.colOff + ng) * p.Cstride + mg] = v;
+        }
+    }
+}
